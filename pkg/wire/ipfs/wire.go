@@ -55,10 +55,12 @@ var (
 const (
 	// connection protection tag
 	connectionTag = "goose"
-	// legacy v0.2.0 protocol: carries Goose messages over IPFS/QUIC datagrams + gob
+	// primary direct-UDP transport protocol with capability negotiation
+	protocolUDPMux = "/goose/udpmux"
+	// backward-compatible direct-UDP protocol for older 0.3.0 peers
+	protocolUDPMuxLegacy = "/goose/0.3.0"
+	// legacy IPFS/QUIC datagram protocol for older 0.2.0 peers
 	protocolLegacyIPFS = "/goose/0.2.0"
-	// v0.3.0 protocol: carries Goose messages over a shared udpmux direct-UDP transport
-	protocolUDPMux = "/goose/0.3.0"
 	// transient error string
 	transientErrorString = "limited connection"
 	// key size
@@ -181,26 +183,37 @@ func (w *IPFSWire) Address() net.IP {
 	return net.ParseIP(ip)
 }
 
-// Protocol returns the negotiated wire version and underlying transport protocol
-// (e.g. "v0.3.0/<transport>" or "v0.2.0/quic").
+// Protocol returns a human-readable transport label for the routing table
+// (e.g. "udpmux/<transport>", "udpmux-compat/<transport>", or "ipfs/quic").
 func (w *IPFSWire) Protocol() string {
-	var ver string
-	if w.s != nil {
-		if v := strings.TrimPrefix(string(w.s.Protocol()), "/goose/"); v != "" {
-			ver = "v" + v
-		}
-	}
 	var transportProto string
 	if w.Transport != nil {
 		transportProto = w.Transport.Protocol()
 	}
-	switch {
-	case ver != "" && transportProto != "":
-		return ver + "/" + transportProto
-	case ver != "":
-		return ver
-	default:
+	if w.s == nil {
 		return transportProto
+	}
+	switch w.s.Protocol() {
+	case protocolUDPMux:
+		if transportProto != "" {
+			return "udpmux/" + transportProto
+		}
+		return "udpmux"
+	case protocolUDPMuxLegacy:
+		if transportProto != "" {
+			return "udpmux-compat/" + transportProto
+		}
+		return "udpmux-compat"
+	case protocolLegacyIPFS:
+		if transportProto != "" {
+			return "ipfs/" + transportProto
+		}
+		return "ipfs"
+	default:
+		if transportProto != "" {
+			return string(w.s.Protocol()) + "/" + transportProto
+		}
+		return string(w.s.Protocol())
 	}
 }
 
@@ -252,8 +265,9 @@ func requireDirectQuicConn(c network.Conn) (*quic.Conn, error) {
 	return qconn, nil
 }
 
-// setupUDPMuxWire creates a v0.3.0 IPFSWire backed by udpmux's direct-UDP transport.
-func setupUDPMuxWire(mux *udpmux.Mux, s network.Stream, outbound bool, cleanup func() error) (*IPFSWire, error) {
+// setupUDPMuxWire creates an IPFSWire backed by udpmux's direct-UDP transport.
+// When legacy is true, it uses the original /goose/0.3.0 compatibility handshake.
+func setupUDPMuxWire(mux *udpmux.Mux, s network.Stream, outbound, legacy bool, cleanup func() error) (*IPFSWire, error) {
 	qconn, err := requireDirectQuicConn(s.Conn())
 	if err != nil {
 		return nil, err
@@ -264,6 +278,7 @@ func setupUDPMuxWire(mux *udpmux.Mux, s network.Stream, outbound bool, cleanup f
 		TLSState:   qconn.ConnectionState().TLS,
 		LocalAddr:  qconn.LocalAddr(),
 		RemoteAddr: qconn.RemoteAddr(),
+		Legacy:     legacy,
 	}
 	var dt udpmux.Transport
 	if outbound {
@@ -332,10 +347,12 @@ func newIPFSWireManager() *IPFSWireManager {
 		BaseWireManager: wire.NewBaseWireManager(),
 	}
 
-	// Register both wire protocol versions:
-	//   - v0.3.0 (udpmux): direct-UDP transport sharing libp2p's UDP socket.
-	//   - v0.2.0 (legacy ipfs): QUIC datagrams for backward compatibility with older nodes.
+	// Register supported wire protocols:
+	//   - /goose/udpmux: capability-negotiated direct-UDP transport sharing libp2p's socket.
+	//   - /goose/0.3.0: backward-compatible direct-UDP transport for older peers.
+	//   - /goose/0.2.0: legacy QUIC datagrams for backward compatibility.
 	m.SetStreamHandler(protocolUDPMux, m.handleInboundStream)
+	m.SetStreamHandler(protocolUDPMuxLegacy, m.handleInboundStream)
 	m.SetStreamHandler(protocolLegacyIPFS, m.handleInboundStream)
 	return m
 }
@@ -353,8 +370,8 @@ func (m *IPFSWireManager) protectStream(s network.Stream) func() error {
 	}
 }
 
-// upgradeStream constructs an IPFSWire for the negotiated protocol version
-// (v0.3.0 udpmux or legacy v0.2.0 ipfs), cleaning up automatically on error.
+// upgradeStream constructs an IPFSWire for the negotiated stream protocol,
+// cleaning up automatically on error.
 func (m *IPFSWireManager) upgradeStream(s network.Stream, outbound bool) (*IPFSWire, error) {
 	cleanup := m.protectStream(s)
 	var (
@@ -363,7 +380,9 @@ func (m *IPFSWireManager) upgradeStream(s network.Stream, outbound bool) (*IPFSW
 	)
 	switch s.Protocol() {
 	case protocolUDPMux:
-		w, err = setupUDPMuxWire(m.P2PHost.mux, s, outbound, cleanup)
+		w, err = setupUDPMuxWire(m.P2PHost.mux, s, outbound, false, cleanup)
+	case protocolUDPMuxLegacy:
+		w, err = setupUDPMuxWire(m.P2PHost.mux, s, outbound, true, cleanup)
 	case protocolLegacyIPFS:
 		w, err = setupLegacyIPFSWire(s, outbound, cleanup)
 	default:
@@ -382,16 +401,16 @@ func (m *IPFSWireManager) handleInboundStream(s network.Stream) {
 		logger.Printf("error accepting %s stream from %s: %s", s.Protocol(), s.Conn().RemotePeer(), err)
 		return
 	}
-	logger.Printf("accepted %s wire stream(%s) peer(%s)", s.Protocol(), s.ID(), s.Conn().RemotePeer())
+	logger.Printf("accepted %s (%s) wire stream(%s) peer(%s)", s.Protocol(), w.Protocol(), s.ID(), s.Conn().RemotePeer())
 	m.In <- w
 }
 
-// openStream opens a stream to peerID, preferring v0.3.0 (udpmux) and falling back
-// to legacy v0.2.0 (ipfs), retrying while the peer is behind a limited relay.
+// openStream opens a stream to peerID, preferring /goose/udpmux and falling back
+// to older protocols, retrying while the peer is behind a limited relay.
 func (m *IPFSWireManager) openStream(peerID peer.ID) (network.Stream, error) {
 	for retries := 30; ; retries-- {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*300)
-		s, err := m.NewStream(ctx, peerID, protocolUDPMux, protocolLegacyIPFS)
+		s, err := m.NewStream(ctx, peerID, protocolUDPMux, protocolUDPMuxLegacy, protocolLegacyIPFS)
 		cancel()
 		if err == nil {
 			return s, nil
@@ -418,7 +437,7 @@ func (m *IPFSWireManager) Dial(endpoint string) error {
 	if err != nil {
 		return err
 	}
-	logger.Printf("dialed %s wire peer(%s)", s.Protocol(), s.Conn().RemotePeer())
+	logger.Printf("dialed %s (%s) wire peer(%s)", s.Protocol(), w.Protocol(), s.Conn().RemotePeer())
 	m.Out <- w
 	return nil
 }
@@ -708,6 +727,51 @@ func newGooseQUICConnManagerFactory(onCreated func(*quicreuse.ConnManager)) func
 	}
 }
 
+// filterTunnelAddrs strips Goose's own virtual TUN interface addresses from libp2p's
+// advertised multiaddrs so peers never recursively tunnel libp2p QUIC/DHT inside Goose.
+func filterTunnelAddrs(addrs []ma.Multiaddr) []ma.Multiaddr {
+	var tunIfIPs []net.IP
+	if iface, err := net.InterfaceByName("goose"); err == nil {
+		if ifAddrs, err := iface.Addrs(); err == nil {
+			for _, a := range ifAddrs {
+				if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+					tunIfIPs = append(tunIfIPs, ipNet.IP)
+				}
+			}
+		}
+	}
+	var cfgIP net.IP
+	if options.LocalAddr != "" {
+		if ip, _, err := net.ParseCIDR(options.LocalAddr); err == nil {
+			cfgIP = ip
+		}
+	}
+
+	out := make([]ma.Multiaddr, 0, len(addrs))
+	for _, addr := range addrs {
+		ipStr, err := addr.ValueForProtocol(ma.P_IP4)
+		if err == nil {
+			if ip := net.ParseIP(ipStr); ip != nil {
+				if wire.IsLocalTunnelIP(ip) || (cfgIP != nil && cfgIP.Equal(ip)) {
+					continue
+				}
+				isTunIf := false
+				for _, tip := range tunIfIPs {
+					if tip.Equal(ip) {
+						isTunIf = true
+						break
+					}
+				}
+				if isTunIf {
+					continue
+				}
+			}
+		}
+		out = append(out, addr)
+	}
+	return out
+}
+
 // create libp2p node
 // circuit relay need to be enabled to hide the real server ip.
 func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.AddrInfo) (host.Host, *dht.IpfsDHT, *udpmux.Mux, *quicreuse.ConnManager, error) {
@@ -751,6 +815,7 @@ func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.A
 	var idht *dht.IpfsDHT
 	opts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddr),
+		libp2p.AddrsFactory(filterTunnelAddrs),
 		libp2p.Identity(priv),
 		// Share the underlying UDP socket between libp2p QUIC and udpmux direct-UDP transports.
 		libp2p.QUICReuse(

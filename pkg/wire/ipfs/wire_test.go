@@ -17,7 +17,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	quic_transport "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/nickjfree/goose/pkg/message"
+	"github.com/nickjfree/goose/pkg/wire"
 	"github.com/nickjfree/goose/pkg/wire/udpmux"
 )
 
@@ -59,7 +61,7 @@ func TestUDPMuxEndToEndOverLibp2p(t *testing.T) {
 
 	wireBCh := make(chan *IPFSWire, 1)
 	hB.SetStreamHandler(protocolUDPMux, func(s network.Stream) {
-		w, err := setupUDPMuxWire(muxB, s, false, func() error {
+		w, err := setupUDPMuxWire(muxB, s, false, false, func() error {
 			_ = s.Close()
 			return s.Conn().Close()
 		})
@@ -76,14 +78,14 @@ func TestUDPMuxEndToEndOverLibp2p(t *testing.T) {
 	if err := hA.Connect(ctx, peer.AddrInfo{ID: hB.ID(), Addrs: hB.Addrs()}); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	sA, err := hA.NewStream(ctx, hB.ID(), protocolUDPMux, protocolLegacyIPFS)
+	sA, err := hA.NewStream(ctx, hB.ID(), protocolUDPMux, protocolUDPMuxLegacy, protocolLegacyIPFS)
 	if err != nil {
 		t.Fatalf("NewStream: %v", err)
 	}
 	if sA.Protocol() != protocolUDPMux {
 		t.Fatalf("negotiated protocol = %s, want %s", sA.Protocol(), protocolUDPMux)
 	}
-	wA, err := setupUDPMuxWire(muxA, sA, true, func() error {
+	wA, err := setupUDPMuxWire(muxA, sA, true, false, func() error {
 		_ = sA.Close()
 		return sA.Conn().Close()
 	})
@@ -99,7 +101,7 @@ func TestUDPMuxEndToEndOverLibp2p(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for inbound udpmux wire on host B")
 	}
-	if !strings.HasPrefix(wA.Protocol(), "v0.3.0/") || wA.Protocol() != wB.Protocol() {
+	if !strings.HasPrefix(wA.Protocol(), "udpmux/") || wA.Protocol() != wB.Protocol() {
 		t.Fatalf("unexpected udpmux wire protocol labels: A=%q B=%q", wA.Protocol(), wB.Protocol())
 	}
 
@@ -168,6 +170,93 @@ func TestUDPMuxEndToEndOverLibp2p(t *testing.T) {
 	}
 }
 
+func TestBackwardCompat_Legacy030Fallback(t *testing.T) {
+	hNew, muxNew, cleanupNew := newTestLibp2pHost(t)
+	defer cleanupNew()
+	hOld030, muxOld030, cleanupOld := newTestLibp2pHost(t)
+	defer cleanupOld()
+
+	// Simulate an existing /goose/0.3.0 node that does not advertise /goose/udpmux.
+	wireBCh := make(chan *IPFSWire, 1)
+	hOld030.SetStreamHandler(protocolUDPMuxLegacy, func(s network.Stream) {
+		w, err := setupUDPMuxWire(muxOld030, s, false, true, func() error {
+			_ = s.Close()
+			return s.Conn().Close()
+		})
+		if err != nil {
+			t.Errorf("setupUDPMuxWire legacy inbound: %v", err)
+			return
+		}
+		wireBCh <- w
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := hNew.Connect(ctx, peer.AddrInfo{ID: hOld030.ID(), Addrs: hOld030.Addrs()}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	s, err := hNew.NewStream(ctx, hOld030.ID(), protocolUDPMux, protocolUDPMuxLegacy, protocolLegacyIPFS)
+	if err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	if s.Protocol() != protocolUDPMuxLegacy {
+		t.Fatalf("protocol = %s, want fallback %s", s.Protocol(), protocolUDPMuxLegacy)
+	}
+	wNew, err := setupUDPMuxWire(muxNew, s, true, true, func() error {
+		_ = s.Close()
+		return s.Conn().Close()
+	})
+	if err != nil {
+		t.Fatalf("setupUDPMuxWire legacy outbound: %v", err)
+	}
+	defer wNew.Close()
+	wOld := <-wireBCh
+	defer wOld.Close()
+
+	if !strings.HasPrefix(wNew.Protocol(), "udpmux-compat/") || wNew.Protocol() != wOld.Protocol() {
+		t.Fatalf("unexpected compat protocol labels: new=%q old=%q", wNew.Protocol(), wOld.Protocol())
+	}
+
+	payload := bytes.Repeat([]byte{0xab}, 1320)
+	if err := wNew.Encode(&message.Message{
+		Type: message.MessageTypePacket,
+		Payload: message.Packet{
+			Src:  net.IPv4(192, 168, 32, 1),
+			Dst:  net.IPv4(10, 5, 29, 245),
+			TTL:  32,
+			Data: payload,
+		},
+	}); err != nil {
+		t.Fatalf("Encode over compat link: %v", err)
+	}
+	var got message.Message
+	if err := wOld.Decode(&got); err != nil {
+		t.Fatalf("Decode on 0.3.0 peer: %v", err)
+	}
+	if !bytes.Equal(got.Payload.(message.Packet).Data, payload) {
+		t.Fatal("payload mismatch over compat link")
+	}
+}
+
+func TestFilterTunnelAddrs(t *testing.T) {
+	wire.SetLocalTunnelIP(net.IPv4(192, 168, 99, 77))
+	addrs := []ma.Multiaddr{
+		ma.StringCast("/ip4/192.168.99.77/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/10.120.16.245/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/175.178.59.130/udp/8802/quic-v1/p2p/QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq/p2p-circuit"),
+	}
+	got := filterTunnelAddrs(addrs)
+	if len(got) != 2 {
+		t.Fatalf("filterTunnelAddrs kept %d addrs (%v), want 2", len(got), got)
+	}
+	for _, a := range got {
+		if strings.Contains(a.String(), "192.168.99.77") {
+			t.Fatalf("tunnel address %s was not filtered out", a)
+		}
+	}
+}
+
 func TestLegacyV020FallbackAndOversizedDrop(t *testing.T) {
 	hDial, _, cleanupDial := newTestLibp2pHost(t)
 	defer cleanupDial()
@@ -194,7 +283,7 @@ func TestLegacyV020FallbackAndOversizedDrop(t *testing.T) {
 	if err := hDial.Connect(ctx, peer.AddrInfo{ID: hLegacy.ID(), Addrs: hLegacy.Addrs()}); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	s, err := hDial.NewStream(ctx, hLegacy.ID(), protocolUDPMux, protocolLegacyIPFS)
+	s, err := hDial.NewStream(ctx, hLegacy.ID(), protocolUDPMux, protocolUDPMuxLegacy, protocolLegacyIPFS)
 	if err != nil {
 		t.Fatalf("NewStream: %v", err)
 	}
@@ -211,7 +300,7 @@ func TestLegacyV020FallbackAndOversizedDrop(t *testing.T) {
 	defer wDial.Close()
 	wLegacy := <-legacyWireCh
 	defer wLegacy.Close()
-	if wDial.Protocol() != "v0.2.0/quic" || wLegacy.Protocol() != "v0.2.0/quic" {
+	if wDial.Protocol() != "ipfs/quic" || wLegacy.Protocol() != "ipfs/quic" {
 		t.Fatalf("unexpected legacy wire protocol labels: dial=%q legacy=%q", wDial.Protocol(), wLegacy.Protocol())
 	}
 
@@ -279,7 +368,7 @@ func BenchmarkUDPMuxDirectUDP_1000B(b *testing.B) {
 
 	wireBCh := make(chan *IPFSWire, 1)
 	hB.SetStreamHandler(protocolUDPMux, func(s network.Stream) {
-		w, err := setupUDPMuxWire(muxB, s, false, func() error {
+		w, err := setupUDPMuxWire(muxB, s, false, false, func() error {
 			_ = s.Close()
 			return s.Conn().Close()
 		})
@@ -296,7 +385,7 @@ func BenchmarkUDPMuxDirectUDP_1000B(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	wA, err := setupUDPMuxWire(muxA, sA, true, func() error {
+	wA, err := setupUDPMuxWire(muxA, sA, true, false, func() error {
 		_ = sA.Close()
 		return sA.Conn().Close()
 	})

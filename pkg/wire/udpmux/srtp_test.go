@@ -170,7 +170,8 @@ func TestSRTPRandomInitAndFramePacing(t *testing.T) {
 		t.Fatalf("initial sendSeq out of safe ROC-0 range: %d, %d", a1.sendSeq, a2.sendSeq)
 	}
 
-	// 2. Verify 60 fps frame-quantized timestamps and M=1 strictly on frame-ending packets.
+	// 2. Verify 60 fps frame-quantized timestamps with natural capture jitter and
+	// M=1 strictly on frame-ending packets.
 	s, _ := testSRTPPair(t, 0x3333, 0x4444)
 	t0 := s.epoch
 
@@ -178,7 +179,7 @@ func TestSRTPRandomInitAndFramePacing(t *testing.T) {
 	ts0a, m0a := s.nextFrameHeader(t0, 1200)
 	ts0b, m0b := s.nextFrameHeader(t0.Add(5*time.Millisecond), 1200)
 	ts0c, m0c := s.nextFrameHeader(t0.Add(10*time.Millisecond), 1200)
-	if ts0a != s.tsOffset || ts0b != ts0a || ts0c != ts0a {
+	if ts0b != ts0a || ts0c != ts0a {
 		t.Fatalf("packets within frame 0 had differing timestamps: %d, %d, %d", ts0a, ts0b, ts0c)
 	}
 	if m0a || m0b || m0c {
@@ -186,29 +187,156 @@ func TestSRTPRandomInitAndFramePacing(t *testing.T) {
 	}
 
 	// Crossing into frame 1 (t=18ms): first packet closes frame 0 (ts0, M=1),
-	// next packet starts frame 1 (ts0+1500, M=0).
+	// next packet starts frame 1 with a jittered ~1500-tick step and M=0.
 	ts0End, m0End := s.nextFrameHeader(t0.Add(18*time.Millisecond), 1200)
 	if ts0End != ts0a || !m0End {
 		t.Fatalf("frame 0 end = (ts=%d, m=%v), want (ts=%d, m=true)", ts0End, m0End, ts0a)
 	}
 	ts1Start, m1Start := s.nextFrameHeader(t0.Add(19*time.Millisecond), 1200)
-	if ts1Start != ts0a+srtpFrameTicks || m1Start {
-		t.Fatalf("frame 1 start = (ts=%d, m=%v), want (ts=%d, m=false)", ts1Start, m1Start, ts0a+srtpFrameTicks)
+	delta1 := int32(ts1Start - ts0a)
+	if m1Start || delta1 < 600 || delta1 > srtpFrameTicks+2*srtpTSJitterMax {
+		t.Fatalf("frame 1 start = (delta=%d, m=%v), want delta in [600, %d] and m=false",
+			delta1, m1Start, srtpFrameTicks+2*srtpTSJitterMax)
+	}
+
+	// Across 12 consecutive frames, timestamps must advance monotonically and NOT be
+	// 100% robotic exact multiples of 1500 ticks.
+	prevTS := ts1Start
+	nonExact := 0
+	for frame := 2; frame <= 13; frame++ {
+		frameT := t0.Add(time.Duration(frame)*srtpFrameInterval + 2*time.Millisecond)
+		_, endM := s.nextFrameHeader(frameT, 1200)
+		if !endM {
+			t.Fatalf("frame %d transition did not close previous frame with M=1", frame)
+		}
+		nextTS, startM := s.nextFrameHeader(frameT.Add(time.Millisecond), 1200)
+		if startM {
+			t.Fatalf("frame %d start unexpectedly set M=1", frame)
+		}
+		d := int32(nextTS - prevTS)
+		if d < 600 {
+			t.Fatalf("frame %d timestamp delta too small: %d", frame, d)
+		}
+		if d%srtpFrameTicks != 0 {
+			nonExact++
+		}
+		prevTS = nextTS
+	}
+	if nonExact == 0 {
+		t.Fatal("all 12 frame deltas were exact multiples of 1500; expected natural capture jitter")
 	}
 
 	// 3. After a 1-second idle gap, an isolated small packet gets M=1 and accurate 90 kHz jump.
-	tsIdle, mIdle := s.nextFrameHeader(t0.Add(time.Second+19*time.Millisecond), 64)
+	idleT := t0.Add(2 * time.Second)
+	tsIdle, mIdle := s.nextFrameHeader(idleT, 64)
 	if !mIdle {
 		t.Fatal("isolated small packet after idle gap should set marker bit")
 	}
-	if tsIdle <= ts1Start {
-		t.Fatalf("timestamp after idle gap did not advance: %d <= %d", tsIdle, ts1Start)
+	if int32(tsIdle-prevTS) <= 0 {
+		t.Fatalf("timestamp after idle gap did not advance: %d <= %d", tsIdle, prevTS)
 	}
 	// A packet arriving immediately after within the same 16.67ms window advances frame once
 	// so M=1 remains strictly the last packet of its timestamp.
-	tsAfterIdle, mAfterIdle := s.nextFrameHeader(t0.Add(time.Second+20*time.Millisecond), 1200)
-	if tsAfterIdle != tsIdle+srtpFrameTicks || mAfterIdle {
-		t.Fatalf("post-idle burst start = (ts=%d, m=%v), want (ts=%d, m=false)", tsAfterIdle, mAfterIdle, tsIdle+srtpFrameTicks)
+	tsAfterIdle, mAfterIdle := s.nextFrameHeader(idleT.Add(time.Millisecond), 1200)
+	if int32(tsAfterIdle-tsIdle) < 600 || mAfterIdle {
+		t.Fatalf("post-idle burst start = (delta=%d, m=%v), want delta>=600 and m=false",
+			int32(tsAfterIdle-tsIdle), mAfterIdle)
+	}
+}
+
+func TestSRTPPaddingExtensionAndSRTCP(t *testing.T) {
+	a, b := testSRTPPair(t, 0x1111, 0x2222)
+	feats := srtpFeatures{pad: true, ext: true, rtcp: true}
+	a.features, b.features = feats, feats
+
+	rKeyAB, rSaltAB := []byte("rtcpkey012345678"), []byte("rtcpsalt0123")
+	rKeyBA, rSaltBA := []byte("876543210yekpctr"), []byte("3210tlaspctr")
+	if err := a.initSRTCPKeys(rKeyAB, rSaltAB, rKeyBA, rSaltBA); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.initSRTCPKeys(rKeyBA, rSaltBA, rKeyAB, rSaltAB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Small 50B TCP-ACK-sized plaintext should get X=1 + P=1 with randomized lengths,
+	// and Open must strip the padding and return the exact original 50 bytes.
+	ackPlain := bytes.Repeat([]byte{0x45}, 50)
+	seenLens := map[int]bool{}
+	for i := 0; i < 20; i++ {
+		wirePkt, err := a.Seal(nil, ackPlain)
+		if err != nil {
+			t.Fatalf("Seal ack %d: %v", i, err)
+		}
+		if wirePkt[0] != (srtpVersionByte | srtpPadBit | srtpExtBit) {
+			t.Fatalf("byte[0] = %#x, want 0xb0 (V=2, P=1, X=1)", wirePkt[0])
+		}
+		if wirePkt[12] != 0xbe || wirePkt[13] != 0xde || wirePkt[14] != 0x00 || wirePkt[15] != 0x01 || wirePkt[16] != 0x32 {
+			t.Fatalf("invalid RFC 8285 abs-send-time extension header: %x", wirePkt[12:20])
+		}
+		if len(wirePkt) < 140 {
+			t.Fatalf("padded ack length = %dB, expected >= 140B", len(wirePkt))
+		}
+		seenLens[len(wirePkt)] = true
+
+		got, err := b.Open(nil, wirePkt)
+		if err != nil {
+			t.Fatalf("Open padded ack %d: %v", i, err)
+		}
+		if !bytes.Equal(got, ackPlain) {
+			t.Fatalf("decoded ack mismatch: len=%d, want %d", len(got), len(ackPlain))
+		}
+	}
+	if len(seenLens) < 5 {
+		t.Fatalf("expected randomized padded lengths across 20 identical ACKs, got only %d distinct lengths", len(seenLens))
+	}
+
+	// 2. Near-MTU 1330B plaintext (10B binary + 1320B IPv4) must stay <= srtpMaxUDPPayload.
+	bigPlain := make([]byte, 1330)
+	for i := range bigPlain {
+		bigPlain[i] = byte(i)
+	}
+	bigWire, err := a.Seal(nil, bigPlain)
+	if err != nil {
+		t.Fatalf("Seal 1330B: %v", err)
+	}
+	if len(bigWire) > srtpMaxUDPPayload {
+		t.Fatalf("1330B sealed length = %dB, exceeds srtpMaxUDPPayload (%dB)", len(bigWire), srtpMaxUDPPayload)
+	}
+	gotBig, err := b.Open(nil, bigWire)
+	if err != nil || !bytes.Equal(gotBig, bigPlain) {
+		t.Fatalf("Open 1330B failed: err=%v len=%d", err, len(gotBig))
+	}
+
+	// 3. SRTCP SealSRTCP / Match / OpenSRTCP + tamper & replay rejection.
+	rtcpPkt, err := a.SealSRTCP(nil)
+	if err != nil {
+		t.Fatalf("SealSRTCP: %v", err)
+	}
+	ssrc, ok := (srtpProtocol{}).Match(rtcpPkt)
+	if !ok || ssrc != 0x2222 {
+		t.Fatalf("srtpProtocol.Match(rtcp) = (%#x, %v), want (0x2222, true)", ssrc, ok)
+	}
+	tampered := append([]byte(nil), rtcpPkt...)
+	tampered[10] ^= 0xff
+	if err := b.OpenSRTCP(tampered); err == nil {
+		t.Fatal("expected tampered SRTCP packet to fail authentication")
+	}
+	if err := b.OpenSRTCP(rtcpPkt); err != nil {
+		t.Fatalf("OpenSRTCP valid packet failed: %v", err)
+	}
+	if err := b.OpenSRTCP(rtcpPkt); err == nil {
+		t.Fatal("expected replayed SRTCP packet to be rejected")
+	}
+
+	// 4. Verify QUIC packets never match isSRTCPPacket either.
+	for _, q := range [][]byte{
+		append([]byte{0xc0, 0xc8}, make([]byte, 64)...),
+		append([]byte{0x43, 0xc8}, make([]byte, 64)...),
+		append([]byte{0x80, 0x00, 0x00, 0x00, 0x00}, make([]byte, 64)...),
+	} {
+		if isSRTCPPacket(q) || isSRTPPacket(q) {
+			t.Fatalf("QUIC-like packet %x falsely matched SRTP/SRTCP", q[:4])
+		}
 	}
 }
 

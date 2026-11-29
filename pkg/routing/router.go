@@ -2,6 +2,7 @@ package routing
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"runtime"
@@ -20,13 +21,19 @@ import (
 const (
 	// idle timeout
 	idleTimeout = time.Second * 300
-	// routing interval
-	routingInterval = time.Second * 30
+	// routing interval (+/-20% jitter applied per peer to avoid clockwork beacons)
+	routingInterval       = time.Second * 30
+	routingIntervalJitter = time.Second * 6
 	// routing entry expire time
 	routingExpire = time.Second * 180
 	// default routing
 	defaultRouting = "0.0.0.0/0"
 )
+
+func nextRoutingInterval() time.Duration {
+	span := int64(2 * routingIntervalJitter)
+	return routingInterval - routingIntervalJitter + time.Duration(rand.Int64N(span+1))
+}
 
 // routing entry
 type routingEntry struct {
@@ -392,15 +399,17 @@ func (r *Router) handleTraffic(p *Port) error {
 // annouce routings to peers
 func (r *Router) handleRouting(p *Port) error {
 	defer p.Close()
-	// annouce routing everty 10 seconds
-	ticker := time.NewTicker(routingInterval)
-	defer ticker.Stop()
+	// Announce routing with jittered intervals (24s..36s) so peers don't emit
+	// synchronized clockwork beacons on the wire.
+	timer := time.NewTimer(nextRoutingInterval())
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-r.closed:
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
+			timer.Reset(nextRoutingInterval())
 			// check routing status
 			r.lock.RLock()
 			state, ok := r.portStats[p]

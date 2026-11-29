@@ -194,11 +194,12 @@ func (m *Message) Split() ([]Message, error) {
 		return []Message{*m}, nil
 	}
 
+	const maxRoutingEntriesPerFragment = 8
 	fragment := []RoutingEntry{}
 	for i := range routingMessage.Routings {
 
 		fragment = append(fragment, routingMessage.Routings[i])
-		if len(fragment) >= 4 {
+		if len(fragment) >= maxRoutingEntriesPerFragment {
 			msg := Message{
 				Type: MessageTypeRouting,
 				Payload: Routing{

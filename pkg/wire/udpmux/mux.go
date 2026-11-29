@@ -60,6 +60,9 @@ type SessionConfig struct {
 	LocalAddr net.Addr
 	// RemoteAddr is the initial peer *net.UDPAddr.
 	RemoteAddr net.Addr
+	// Legacy uses the original fixed 8-byte /goose/0.3.0 handshake for backward
+	// compatibility with older nodes that do not support /goose/udpmux negotiation.
+	Legacy bool
 }
 
 // udpProtocol identifies incoming UDP datagrams belonging to a multiplexed direct-UDP

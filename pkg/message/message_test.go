@@ -101,6 +101,39 @@ func TestDecodeBinaryMalformed(t *testing.T) {
 	}
 }
 
+func TestRoutingSplitFitsLegacyQUICLimit(t *testing.T) {
+	entries := make([]RoutingEntry, 25)
+	for i := range entries {
+		entries[i] = RoutingEntry{
+			Network: net.IPNet{IP: net.IPv4(192, 168, byte(i), 1), Mask: net.CIDRMask(32, 32)},
+			Metric:  3,
+			Rtt:     42,
+			Origin:  "QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq",
+			Name:    "node-example.nj,ipfs",
+		}
+	}
+	msg := Message{
+		Type:    MessageTypeRouting,
+		Payload: Routing{Type: MessageTypeRouting, Routings: entries},
+	}
+	frags, err := msg.Split()
+	if err != nil {
+		t.Fatalf("Split: %v", err)
+	}
+	if len(frags) != 4 {
+		t.Fatalf("len(frags) = %d, want 4 (8+8+8+1)", len(frags))
+	}
+	for i := range frags {
+		raw, err := frags[i].Encode()
+		if err != nil {
+			t.Fatalf("Encode frag %d: %v", i, err)
+		}
+		if len(raw) > 1200 {
+			t.Fatalf("frag %d gob size = %dB, exceeds safe legacy QUIC datagram ceiling (1200B)", i, len(raw))
+		}
+	}
+}
+
 func BenchmarkEncodeDecodeBinary_1000B(b *testing.B) {
 	msg := Message{
 		Type: MessageTypePacket,

@@ -25,7 +25,33 @@ var (
 	inboundWires = make(chan Wire)
 	// boutbound wire channel
 	outboundWires = make(chan Wire)
+
+	// local tunnel IP tracked so P2P transports never advertise or dial over Goose's own TUN.
+	localTunnelIPMu sync.RWMutex
+	localTunnelIP   net.IP
 )
+
+// SetLocalTunnelIP records the active IPv4 address assigned to Goose's local TUN interface.
+func SetLocalTunnelIP(ip net.IP) {
+	localTunnelIPMu.Lock()
+	if ip4 := ip.To4(); ip4 != nil {
+		cp := make(net.IP, len(ip4))
+		copy(cp, ip4)
+		localTunnelIP = cp
+	}
+	localTunnelIPMu.Unlock()
+}
+
+// IsLocalTunnelIP reports whether ip matches Goose's active local TUN IPv4 address.
+func IsLocalTunnelIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	localTunnelIPMu.RLock()
+	cur := localTunnelIP
+	localTunnelIPMu.RUnlock()
+	return cur != nil && cur.Equal(ip)
+}
 
 // wire interface
 type Wire interface {

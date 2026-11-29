@@ -49,6 +49,7 @@ func NewTunWire(name string, addr string) (wire.Wire, error) {
 		ifTun.Close()
 		return nil, err
 	}
+	wire.SetLocalTunnelIP(address)
 	return &TunWire{
 		ifTun:   ifTun,
 		name:    name,
@@ -72,6 +73,7 @@ func (w *TunWire) ChangeAddress(addr string) error {
 		return err
 	}
 	w.address = localIP
+	wire.SetLocalTunnelIP(localIP)
 	return nil
 }
 
