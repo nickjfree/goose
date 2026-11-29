@@ -127,12 +127,12 @@ func SetupNAT(tun string) error {
 		{
 			Table: "mangle",
 			Chain: "GOOSE-FORWARD",
-			Rule:  []string{"-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-i", tun, "-j", "TCPMSS", "--set-mss", "940"},
+			Rule:  []string{"-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-i", tun, "-j", "TCPMSS", "--set-mss", "1260"},
 		},
 		{
 			Table: "mangle",
 			Chain: "GOOSE-FORWARD",
-			Rule:  []string{"-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-o", tun, "-j", "TCPMSS", "--set-mss", "940"},
+			Rule:  []string{"-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-o", tun, "-j", "TCPMSS", "--set-mss", "1260"},
 		},
 	}
 

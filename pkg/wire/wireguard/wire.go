@@ -122,6 +122,10 @@ func (t *TunDevice) Address() net.IP {
 	return t.address
 }
 
+func (t *TunDevice) Protocol() string {
+	return "wireguard"
+}
+
 // Encode
 func (t *TunDevice) Encode(msg *message.Message) error {
 
@@ -251,7 +255,7 @@ func (t *TunDevice) File() *os.File {
 }
 
 func (t *TunDevice) MTU() (int, error) {
-	return 1000, nil
+	return 1320, nil
 }
 
 func (t *TunDevice) Events() <-chan tun.Event {

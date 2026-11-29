@@ -62,6 +62,10 @@ func (w *TunWire) Address() net.IP {
 	return w.address
 }
 
+func (w *TunWire) Protocol() string {
+	return "tun"
+}
+
 // Encode
 func (w *TunWire) Encode(msg *message.Message) error {
 

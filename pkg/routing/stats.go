@@ -180,8 +180,8 @@ func (r *Router) portNames() (map[*Port]string, map[string]bool) {
 	names := map[*Port]string{}
 	locals := map[string]bool{}
 
-	r.lock.Lock()
-	defer r.lock.Unlock()
+	r.lock.RLock()
+	defer r.lock.RUnlock()
 
 	all, err := r.routeTable.CoveredNetworks(*cidranger.AllIPv4)
 	if err != nil {

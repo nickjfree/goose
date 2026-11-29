@@ -1,12 +1,14 @@
 package fakeip
 
 import (
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/pkg/errors"
+	"encoding/binary"
 	"log"
 	"net"
 	"os"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/pkg/errors"
 
 	"github.com/nickjfree/goose/pkg/message"
 )
@@ -43,7 +45,96 @@ type ChecksumLayer interface {
 	SetNetworkLayerForChecksum(gopacket.NetworkLayer) error
 }
 
+// isUDPPort53Response quickly checks raw IPv4+UDP header bytes to avoid invoking
+// gopacket on non-DNS traffic (which accounts for >99% of packets).
+func isUDPPort53Response(data []byte) bool {
+	if len(data) < 28 || (data[0]>>4) != 4 || data[9] != 17 {
+		return false
+	}
+	ihl := int(data[0]&0x0f) * 4
+	if ihl < 20 || len(data) < ihl+8 {
+		return false
+	}
+	// DNS responses arrive from UDP source port 53 (or destination port 53 if swapped).
+	srcPort := binary.BigEndian.Uint16(data[ihl : ihl+2])
+	dstPort := binary.BigEndian.Uint16(data[ihl+2 : ihl+4])
+	return srcPort == 53 || dstPort == 53
+}
+
+// csumUpdate16 incrementally updates an RFC 1071/1624 1's-complement checksum when
+// replacing a 16-bit word oldVal with newVal.
+func csumUpdate16(hc, oldVal, newVal uint16) uint16 {
+	sum := uint32(^hc) + uint32(^oldVal) + uint32(newVal)
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// rewriteIPv4Addr updates either the IPv4 source (isSrc=true) or destination address
+// in-place and fixes the IPv4 header and TCP/UDP pseudo-header checksums per RFC 1624.
+func rewriteIPv4Addr(data []byte, isSrc bool, newIP net.IP) bool {
+	if len(data) < 20 || (data[0]>>4) != 4 {
+		return false
+	}
+	ihl := int(data[0]&0x0f) * 4
+	if ihl < 20 || len(data) < ihl {
+		return false
+	}
+	new4 := newIP.To4()
+	if new4 == nil {
+		return false
+	}
+
+	off := 16
+	if isSrc {
+		off = 12
+	}
+	oldHi := binary.BigEndian.Uint16(data[off : off+2])
+	oldLo := binary.BigEndian.Uint16(data[off+2 : off+4])
+	newHi := binary.BigEndian.Uint16(new4[0:2])
+	newLo := binary.BigEndian.Uint16(new4[2:4])
+
+	copy(data[off:off+4], new4)
+
+	ipCsum := binary.BigEndian.Uint16(data[10:12])
+	ipCsum = csumUpdate16(ipCsum, oldHi, newHi)
+	ipCsum = csumUpdate16(ipCsum, oldLo, newLo)
+	binary.BigEndian.PutUint16(data[10:12], ipCsum)
+
+	// Only update L4 checksums on the first IP fragment (fragment offset == 0).
+	if binary.BigEndian.Uint16(data[6:8])&0x1fff != 0 {
+		return true
+	}
+	switch data[9] {
+	case 6: // TCP
+		if len(data) >= ihl+18 {
+			tcpCsum := binary.BigEndian.Uint16(data[ihl+16 : ihl+18])
+			tcpCsum = csumUpdate16(tcpCsum, oldHi, newHi)
+			tcpCsum = csumUpdate16(tcpCsum, oldLo, newLo)
+			binary.BigEndian.PutUint16(data[ihl+16:ihl+18], tcpCsum)
+		}
+	case 17: // UDP
+		if len(data) >= ihl+8 {
+			udpCsum := binary.BigEndian.Uint16(data[ihl+6 : ihl+8])
+			// RFC 768: 0x0000 means checksum disabled; non-zero checksum yielding 0 becomes 0xFFFF.
+			if udpCsum != 0 {
+				udpCsum = csumUpdate16(udpCsum, oldHi, newHi)
+				udpCsum = csumUpdate16(udpCsum, oldLo, newLo)
+				if udpCsum == 0 {
+					udpCsum = 0xffff
+				}
+				binary.BigEndian.PutUint16(data[ihl+6:ihl+8], udpCsum)
+			}
+		}
+	}
+	return true
+}
+
 func (manager *FakeIPManager) fakeDnsResponse(p *message.Packet) (bool, error) {
+	if !isUDPPort53Response(p.Data) {
+		return false, nil
+	}
 
 	packet := gopacket.NewPacket(p.Data, layers.LayerTypeIPv4, gopacket.Default)
 
@@ -130,29 +221,12 @@ func (manager *FakeIPManager) fakeDnsResponse(p *message.Packet) (bool, error) {
 
 // replace fake ip to real ip
 func (manager *FakeIPManager) dNAT(p *message.Packet) error {
-
-	packet := gopacket.NewPacket(p.Data, layers.LayerTypeIPv4, gopacket.Default)
-
-	if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
-		ip := ipLayer.(*layers.IPv4)
-		if dst := manager.toReal(ip.DstIP); dst != nil {
-			// set network layers
-			for _, layer := range packet.Layers() {
-				if checksum, ok := layer.(ChecksumLayer); ok {
-					checksum.SetNetworkLayerForChecksum(ip)
-				}
-			}
-			ip.DstIP = *dst
-			buffer := gopacket.NewSerializeBuffer()
-			options := gopacket.SerializeOptions{
-				ComputeChecksums: true,
-				FixLengths:       true,
-			}
-			if err := gopacket.SerializePacket(buffer, options, packet); err != nil {
-				return errors.WithStack(err)
-			}
+	if len(p.Data) < 20 || (p.Data[0]>>4) != 4 {
+		return nil
+	}
+	if dst := manager.toReal(net.IP(p.Data[16:20])); dst != nil {
+		if rewriteIPv4Addr(p.Data, false, *dst) {
 			p.Dst = *dst
-			p.Data = buffer.Bytes()
 		}
 	}
 	return nil
@@ -160,29 +234,12 @@ func (manager *FakeIPManager) dNAT(p *message.Packet) error {
 
 // replace real src ip to fake ip
 func (manager *FakeIPManager) sNAT(p *message.Packet) error {
-
-	packet := gopacket.NewPacket(p.Data, layers.LayerTypeIPv4, gopacket.Default)
-
-	if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
-		ip := ipLayer.(*layers.IPv4)
-		if src := manager.toFake(ip.SrcIP); src != nil {
-			// set network layers
-			for _, layer := range packet.Layers() {
-				if checksum, ok := layer.(ChecksumLayer); ok {
-					checksum.SetNetworkLayerForChecksum(ip)
-				}
-			}
-			ip.SrcIP = *src
-			buffer := gopacket.NewSerializeBuffer()
-			options := gopacket.SerializeOptions{
-				ComputeChecksums: true,
-				FixLengths:       true,
-			}
-			if err := gopacket.SerializePacket(buffer, options, packet); err != nil {
-				return errors.WithStack(err)
-			}
+	if len(p.Data) < 20 || (p.Data[0]>>4) != 4 {
+		return nil
+	}
+	if src := manager.toFake(net.IP(p.Data[12:16])); src != nil {
+		if rewriteIPv4Addr(p.Data, true, *src) {
 			p.Src = *src
-			p.Data = buffer.Bytes()
 		}
 	}
 	return nil

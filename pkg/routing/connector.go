@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nickjfree/goose/pkg/message"
@@ -22,8 +23,8 @@ var (
 const (
 	// connection concurrenty
 	dialConcurrency = 8
-	// port send buffer size
-	portBufferSize = 2048
+	// port send buffer size; kept small (~256 KB) to bound FIFO bufferbloat
+	portBufferSize = 256
 	// max retries
 	connMaxRetries = 32
 
@@ -97,10 +98,10 @@ type Port struct {
 	close sync.Once
 	// context
 	ctx context.Context
-	// packete in
-	pktIn int64
-	// packet out
-	pktOut int64
+	// packet counters
+	pktIn   atomic.Int64
+	pktOut  atomic.Int64
+	pktDrop atomic.Int64
 }
 
 func NewBaseConnector(r *Router) (Connector, error) {
@@ -342,7 +343,7 @@ func (p *Port) ReadPacket(packet *message.Packet) error {
 		case message.MessageTypePacket:
 			if pkt, ok := msg.Payload.(message.Packet); ok {
 				*packet = pkt
-				p.pktIn = p.pktIn + 1
+				p.pktIn.Add(1)
 				return nil
 			} else {
 				return errors.Errorf("invalid packet %+v", msg)
@@ -358,21 +359,19 @@ func (p *Port) ReadPacket(packet *message.Packet) error {
 	}
 }
 
-// send packet to target wire
+// send packet to target wire without blocking the caller's ingress goroutine.
+// Dropping when a slow peer's queue is full prevents head-of-line blocking across
+// unrelated peers and gives the slow peer's inner TCP immediate congestion feedback.
 func (p *Port) WritePacket(packet *message.Packet) error {
 	select {
 	case p.output <- *packet:
+		return nil
+	case <-p.ctx.Done():
+		return errors.Errorf("port(%s) closed", p.w.Endpoint())
 	default:
-		// throttle
-		timer := time.NewTimer(time.Second * 30)
-		defer timer.Stop()
-		select {
-		case p.output <- *packet:
-		case <-timer.C:
-			return errors.Errorf("port(%s) dead", p.w.Endpoint())
-		}
+		p.pktDrop.Add(1)
+		return nil
 	}
-	return nil
 }
 
 // send routing info to peers
@@ -403,6 +402,10 @@ func (p *Port) String() string {
 
 func (p *Port) Address() net.IP {
 	return p.w.Address()
+}
+
+func (p *Port) Protocol() string {
+	return p.w.Protocol()
 }
 
 func (p *Port) PeerID() string {
@@ -463,7 +466,7 @@ func (p *Port) handleOutput() error {
 			if err := p.w.Encode(&msg); err != nil {
 				return err
 			}
-			p.pktOut = p.pktOut + 1
+			p.pktOut.Add(1)
 		case routings := <-p.announce:
 			msg := message.Message{
 				Type:    message.MessageTypeRouting,

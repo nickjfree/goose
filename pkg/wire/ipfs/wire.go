@@ -6,12 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"net"
 	"os"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -28,12 +29,14 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/observedaddrs"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	quic_transport "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/quic-go/quic-go"
 
 	"github.com/nickjfree/goose/pkg/message"
 	"github.com/nickjfree/goose/pkg/options"
 	"github.com/nickjfree/goose/pkg/wire"
+	"github.com/nickjfree/goose/pkg/wire/udpmux"
 	"github.com/pkg/errors"
 )
 
@@ -52,9 +55,11 @@ var (
 const (
 	// connection protection tag
 	connectionTag = "goose"
-	// protocol name
-	protocolName = "/goose/0.2.0"
-	// transiend error string
+	// legacy v0.2.0 protocol: carries Goose messages over IPFS/QUIC datagrams + gob
+	protocolLegacyIPFS = "/goose/0.2.0"
+	// v0.3.0 protocol: carries Goose messages over a shared udpmux direct-UDP transport
+	protocolUDPMux = "/goose/0.3.0"
+	// transient error string
 	transientErrorString = "limited connection"
 	// key size
 	keyBits = 2048
@@ -99,16 +104,68 @@ func getQuicConn(c network.Conn) *quic.Conn {
 	return nil
 }
 
-// ipfs wire
+// quicDatagramTransport implements udpmux.Transport over legacy QUIC datagrams (/goose/0.2.0).
+type quicDatagramTransport struct {
+	conn        *quic.Conn
+	endpoint    string
+	mtuWarnOnce sync.Once
+}
+
+func (t *quicDatagramTransport) Protocol() string {
+	return "quic"
+}
+
+func (t *quicDatagramTransport) Send(msg *message.Message) error {
+	buf, err := msg.Encode()
+	if err != nil {
+		return err
+	}
+	if err := t.conn.SendDatagram(buf); err != nil {
+		// Dropping an oversized forwarded packet (e.g. >1094B UDP from eth0 MTU 1500)
+		// is far safer than tearing down the entire peer connection.
+		var tooLarge *quic.DatagramTooLargeError
+		if errors.As(err, &tooLarge) {
+			t.mtuWarnOnce.Do(func() {
+				logger.Printf("dropping oversized legacy datagram (%dB > max %dB) to %s",
+					len(buf), tooLarge.MaxDatagramPayloadSize, t.endpoint)
+			})
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func (t *quicDatagramTransport) Receive(msg *message.Message) error {
+	buf, err := t.conn.ReceiveDatagram(context.Background())
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return msg.Decode(buf)
+}
+
+func (t *quicDatagramTransport) RemoteIP() net.IP {
+	if addr, ok := t.conn.RemoteAddr().(*net.UDPAddr); ok {
+		return addr.IP
+	}
+	return nil
+}
+
+func (t *quicDatagramTransport) Close() error {
+	return nil
+}
+
+var _ udpmux.Transport = (*quicDatagramTransport)(nil)
+
+// IPFSWire bridges a libp2p peer connection to the Goose router, delegating packet
+// framing and transport to its embedded udpmux.Transport.
 type IPFSWire struct {
-	// base
 	wire.BaseWire
-	// stream
-	s network.Stream
-	// quic connection
-	conn *quic.Conn
-	// close func
+	udpmux.Transport
+	s         network.Stream
+	conn      *quic.Conn
 	closeFunc func() error
+	closeOnce sync.Once
 }
 
 func (w *IPFSWire) Endpoint() string {
@@ -116,54 +173,141 @@ func (w *IPFSWire) Endpoint() string {
 }
 
 func (w *IPFSWire) Address() net.IP {
+	if ip := w.Transport.RemoteIP(); ip != nil {
+		return ip
+	}
 	peerAddr := w.s.Conn().RemoteMultiaddr()
 	ip, _ := peerAddr.ValueForProtocol(ma.P_IP4)
 	return net.ParseIP(ip)
 }
 
-// Encode
+// Protocol returns the negotiated wire version and underlying transport protocol
+// (e.g. "v0.3.0/<transport>" or "v0.2.0/quic").
+func (w *IPFSWire) Protocol() string {
+	var ver string
+	if w.s != nil {
+		if v := strings.TrimPrefix(string(w.s.Protocol()), "/goose/"); v != "" {
+			ver = "v" + v
+		}
+	}
+	var transportProto string
+	if w.Transport != nil {
+		transportProto = w.Transport.Protocol()
+	}
+	switch {
+	case ver != "" && transportProto != "":
+		return ver + "/" + transportProto
+	case ver != "":
+		return ver
+	default:
+		return transportProto
+	}
+}
+
+// Encode splits periodic routing updates if needed and sends each message via Transport.
 func (w *IPFSWire) Encode(msg *message.Message) error {
-	var err error
-	var msgs []message.Message
-	// routings message may exceed MTU, split it
 	if msg.Type == message.MessageTypeRouting {
-		msgs, err = msg.Split()
+		msgs, err := msg.Split()
 		if err != nil {
 			return err
+		}
+		for i := range msgs {
+			if err := w.Transport.Send(&msgs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return w.Transport.Send(msg)
+}
+
+// Decode receives the next message from Transport.
+func (w *IPFSWire) Decode(msg *message.Message) error {
+	return w.Transport.Receive(msg)
+}
+
+// Close tears down the datagram transport and underlying libp2p stream/connection.
+func (w *IPFSWire) Close() error {
+	w.closeOnce.Do(func() {
+		if w.Transport != nil {
+			_ = w.Transport.Close()
+		}
+		if w.closeFunc != nil {
+			_ = w.closeFunc()
+		}
+	})
+	return nil
+}
+
+// requireDirectQuicConn rejects relayed (p2p-circuit) or non-QUIC peer connections
+// and returns the underlying *quic.Conn.
+func requireDirectQuicConn(c network.Conn) (*quic.Conn, error) {
+	if isP2PCircuitAddress(c.RemoteMultiaddr()) {
+		return nil, errors.Errorf("ignore unlimited relay %+v", c)
+	}
+	qconn := getQuicConn(c)
+	if qconn == nil {
+		return nil, errors.Errorf("peer connection is not quic: %s", c)
+	}
+	return qconn, nil
+}
+
+// setupUDPMuxWire creates a v0.3.0 IPFSWire backed by udpmux's direct-UDP transport.
+func setupUDPMuxWire(mux *udpmux.Mux, s network.Stream, outbound bool, cleanup func() error) (*IPFSWire, error) {
+	qconn, err := requireDirectQuicConn(s.Conn())
+	if err != nil {
+		return nil, err
+	}
+	cfg := udpmux.SessionConfig{
+		Context:    qconn.Context(),
+		Stream:     s,
+		TLSState:   qconn.ConnectionState().TLS,
+		LocalAddr:  qconn.LocalAddr(),
+		RemoteAddr: qconn.RemoteAddr(),
+	}
+	var dt udpmux.Transport
+	if outbound {
+		dt, err = mux.Dial(cfg)
+	} else {
+		dt, err = mux.Accept(cfg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &IPFSWire{
+		Transport: dt,
+		s:         s,
+		conn:      qconn,
+		closeFunc: cleanup,
+	}, nil
+}
+
+// setupLegacyIPFSWire creates a legacy v0.2.0 IPFSWire backed by QUIC datagrams,
+// exchanging the original "hello" stream handshake.
+func setupLegacyIPFSWire(s network.Stream, outbound bool, cleanup func() error) (*IPFSWire, error) {
+	if outbound {
+		if _, err := s.Write([]byte("hello")); err != nil {
+			return nil, errors.WithStack(err)
 		}
 	} else {
-		// traffic message, risk of exceeding MTU
-		// TODO: fix this, can we lower the MTU of the tunnel interface?
-		msgs = []message.Message{*msg}
-	}
-	for _, msg := range msgs {
-		buf, err := msg.Encode()
-		if err != nil {
-			return err
-		}
-		if err := w.conn.SendDatagram(buf); err != nil {
-			return errors.WithStack(err)
+		buf := make([]byte, 32)
+		if _, err := s.Read(buf); err != nil {
+			return nil, errors.WithStack(err)
 		}
 	}
-	return nil
-}
-
-// Decode
-func (w *IPFSWire) Decode(msg *message.Message) error {
-	buf, err := w.conn.ReceiveDatagram(context.Background())
+	qconn, err := requireDirectQuicConn(s.Conn())
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, err
 	}
-	if err := msg.Decode(buf); err != nil {
-		return err
-	}
-	return nil
-}
-
-// send message to ipfs wire
-func (w *IPFSWire) Close() error {
-	w.closeFunc()
-	return nil
+	return &IPFSWire{
+		Transport: &quicDatagramTransport{
+			conn:     qconn,
+			endpoint: fmt.Sprintf("ipfs/%s", s.Conn().RemotePeer()),
+		},
+		s:         s,
+		conn:      qconn,
+		closeFunc: cleanup,
+	}, nil
 }
 
 // IPFS wire manager
@@ -187,107 +331,96 @@ func newIPFSWireManager() *IPFSWireManager {
 		P2PHost:         host,
 		BaseWireManager: wire.NewBaseWireManager(),
 	}
-	// set server stream handler
-	m.SetStreamHandler(protocolName, func(s network.Stream) {
-		host.ConnManager().Protect(s.Conn().RemotePeer(), connectionTag)
-		// close func
-		close := func() error {
-			// unprotect connecttion
-			host.ConnManager().Unprotect(s.Conn().RemotePeer(), connectionTag)
-			// close stream
-			s.Close()
-			// we use quic datagram, also close the connection
-			s.Conn().Close()
-			return nil
-		}
-		// read the hello
-		buf := make([]byte, 32)
-		if _, err := s.Read(buf); err != nil {
-			close()
-			logger.Printf("error reading client hello %s", err)
-			return
-		}
-		// ignore unlimit relay connections
-		if isP2PCircuitAddress(s.Conn().RemoteMultiaddr()) {
-			close()
-			logger.Printf("ignore unlimited relay %+v", s.Conn())
-			return
-		}
-		logger.Printf("received new stream(%s) peerId (%s) data %s", s.ID(), s.Conn().RemotePeer(), string(buf))
-		qconn := getQuicConn(s.Conn())
-		if qconn == nil {
-			close()
-			logger.Printf("peer connection is not quic: %s", s.Conn())
-			return
-		}
-		// got an inbound wire
-		m.In <- &IPFSWire{
-			s:         s,
-			conn:      qconn,
-			closeFunc: close,
-		}
-	})
+
+	// Register both wire protocol versions:
+	//   - v0.3.0 (udpmux): direct-UDP transport sharing libp2p's UDP socket.
+	//   - v0.2.0 (legacy ipfs): QUIC datagrams for backward compatibility with older nodes.
+	m.SetStreamHandler(protocolUDPMux, m.handleInboundStream)
+	m.SetStreamHandler(protocolLegacyIPFS, m.handleInboundStream)
 	return m
 }
 
-func (m *IPFSWireManager) Dial(endpoint string) error {
+// protectStream protects the peer connection from ConnManager trimming and returns
+// a cleanup callback that unprotects and closes the stream and underlying connection.
+func (m *IPFSWireManager) protectStream(s network.Stream) func() error {
+	peerID := s.Conn().RemotePeer()
+	m.ConnManager().Protect(peerID, connectionTag)
+	return func() error {
+		m.ConnManager().Unprotect(peerID, connectionTag)
+		_ = s.Close()
+		_ = s.Conn().Close()
+		return nil
+	}
+}
 
+// upgradeStream constructs an IPFSWire for the negotiated protocol version
+// (v0.3.0 udpmux or legacy v0.2.0 ipfs), cleaning up automatically on error.
+func (m *IPFSWireManager) upgradeStream(s network.Stream, outbound bool) (*IPFSWire, error) {
+	cleanup := m.protectStream(s)
+	var (
+		w   *IPFSWire
+		err error
+	)
+	switch s.Protocol() {
+	case protocolUDPMux:
+		w, err = setupUDPMuxWire(m.P2PHost.mux, s, outbound, cleanup)
+	case protocolLegacyIPFS:
+		w, err = setupLegacyIPFSWire(s, outbound, cleanup)
+	default:
+		err = errors.Errorf("unsupported wire protocol %s", s.Protocol())
+	}
+	if err != nil {
+		_ = cleanup()
+		return nil, err
+	}
+	return w, nil
+}
+
+func (m *IPFSWireManager) handleInboundStream(s network.Stream) {
+	w, err := m.upgradeStream(s, false)
+	if err != nil {
+		logger.Printf("error accepting %s stream from %s: %s", s.Protocol(), s.Conn().RemotePeer(), err)
+		return
+	}
+	logger.Printf("accepted %s wire stream(%s) peer(%s)", s.Protocol(), s.ID(), s.Conn().RemotePeer())
+	m.In <- w
+}
+
+// openStream opens a stream to peerID, preferring v0.3.0 (udpmux) and falling back
+// to legacy v0.2.0 (ipfs), retrying while the peer is behind a limited relay.
+func (m *IPFSWireManager) openStream(peerID peer.ID) (network.Stream, error) {
+	for retries := 30; ; retries-- {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*300)
+		s, err := m.NewStream(ctx, peerID, protocolUDPMux, protocolLegacyIPFS)
+		cancel()
+		if err == nil {
+			return s, nil
+		}
+		if retries > 0 && strings.Contains(err.Error(), transientErrorString) {
+			logger.Printf("limited connection, try again for %s", peerID)
+			time.Sleep(time.Second * 15)
+			continue
+		}
+		return nil, errors.WithStack(err)
+	}
+}
+
+func (m *IPFSWireManager) Dial(endpoint string) error {
 	peerID, err := peer.Decode(endpoint)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	p := &peer.AddrInfo{
-		ID: peerID,
+	s, err := m.openStream(peerID)
+	if err != nil {
+		return err
 	}
-	// connect to the peer
-	retries := 30
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*300)
-		defer cancel()
-		s, err := m.NewStream(ctx, p.ID, protocolName)
-		msg := fmt.Sprintf("%s", err)
-		if err != nil && retries > 0 && strings.Contains(msg, transientErrorString) {
-			logger.Printf("limited connection, try again for %s", p.ID)
-			time.Sleep(time.Second * 15)
-			retries -= 1
-			continue
-		} else if err != nil {
-			return errors.WithStack(err)
-		}
-		m.ConnManager().Protect(s.Conn().RemotePeer(), connectionTag)
-		// close func
-		close := func() error {
-			// unprotect connecttion
-			m.ConnManager().Unprotect(s.Conn().RemotePeer(), connectionTag)
-			// close stream
-			s.Close()
-			// we use quic datagram, also close the connection
-			s.Conn().Close()
-			return nil
-		}
-		// send hello to make sure there is only one stream bettwen 2 peers
-		if _, err := s.Write([]byte("hello")); err != nil {
-			close()
-			return errors.WithStack(err)
-		}
-		// ignore unlimit relay connections
-		if isP2PCircuitAddress(s.Conn().RemoteMultiaddr()) {
-			close()
-			return errors.Errorf("ignore unlimited relay %+v", s.Conn())
-		}
-		qconn := getQuicConn(s.Conn())
-		if qconn == nil {
-			close()
-			return errors.Errorf("peer connection is not quic: %s", s.Conn())
-		}
-		// got an outbound wire
-		m.Out <- &IPFSWire{
-			s:         s,
-			conn:      qconn,
-			closeFunc: close,
-		}
-		return nil
+	w, err := m.upgradeStream(s, true)
+	if err != nil {
+		return err
 	}
+	logger.Printf("dialed %s wire peer(%s)", s.Protocol(), s.Conn().RemotePeer())
+	m.Out <- w
+	return nil
 }
 
 func (m *IPFSWireManager) Protocol() string {
@@ -302,6 +435,10 @@ type P2PHost struct {
 	*dis_routing.RoutingDiscovery
 	// dht
 	dht *dht.IpfsDHT
+	// shared udpmux backing the QUIC transport
+	mux *udpmux.Mux
+	// custom quicreuse conn manager closed alongside the host
+	qcm *quicreuse.ConnManager
 	// peer info channel for auto relay
 	peerChan chan peer.AddrInfo
 	// host context
@@ -336,16 +473,18 @@ func NewP2PHost() (*P2PHost, error) {
 		return c
 	}
 	// create p2p host
-	host, dht, err := createHost(peerSource)
+	host, idht, mux, qcm, err := createHost(peerSource)
 	if err != nil {
 		return nil, err
 	}
-	routingDiscovery := dis_routing.NewRoutingDiscovery(dht)
+	routingDiscovery := dis_routing.NewRoutingDiscovery(idht)
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &P2PHost{
 		Host:             host,
 		RoutingDiscovery: routingDiscovery,
-		dht:              dht,
+		dht:              idht,
+		mux:              mux,
+		qcm:              qcm,
 		ctx:              ctx,
 		peerChan:         peerChan,
 		cancel:           cancel,
@@ -355,6 +494,18 @@ func NewP2PHost() (*P2PHost, error) {
 		return nil, err
 	}
 	return h, nil
+}
+
+// Close shuts down the libp2p host and its custom QUIC connection manager.
+func (h *P2PHost) Close() error {
+	if h.cancel != nil {
+		h.cancel()
+	}
+	err := h.Host.Close()
+	if h.qcm != nil {
+		_ = h.qcm.Close()
+	}
+	return err
 }
 
 // bootstrap with public peers
@@ -504,7 +655,7 @@ func getPrivKey(path string) (crypto.PrivKey, error) {
 		return nil, errors.WithStack(err)
 	}
 	defer keyFile.Close()
-	if data, err := ioutil.ReadAll(keyFile); err != nil {
+	if data, err := io.ReadAll(keyFile); err != nil {
 		return nil, errors.WithStack(err)
 	} else {
 		privKey, err := crypto.UnmarshalPrivateKey(data)
@@ -515,18 +666,60 @@ func getPrivKey(path string) (crypto.PrivKey, error) {
 	}
 }
 
+// newGooseQUICConnManagerFactory builds a libp2p.QUICReuse constructor that preserves
+// go-libp2p's default ResourceManager ConnContext and VerifySourceAddress hooks while
+// allowing quicreuse.OverrideListenUDP to intercept UDP sockets.
+func newGooseQUICConnManagerFactory(onCreated func(*quicreuse.ConnManager)) func(quic.StatelessResetKey, quic.TokenGeneratorKey, network.ResourceManager, ...quicreuse.Option) (*quicreuse.ConnManager, error) {
+	return func(
+		key quic.StatelessResetKey,
+		tokenGenerator quic.TokenGeneratorKey,
+		rm network.ResourceManager,
+		opts ...quicreuse.Option,
+	) (*quicreuse.ConnManager, error) {
+		baseOpts := []quicreuse.Option{
+			quicreuse.ConnContext(func(ctx context.Context, clientInfo *quic.ClientInfo) (context.Context, error) {
+				addr, err := quicreuse.ToQuicMultiaddr(clientInfo.RemoteAddr, quic.Version1)
+				if err != nil {
+					addr = nil
+				}
+				scope, err := rm.OpenConnection(network.DirInbound, false, addr)
+				if err != nil {
+					return ctx, err
+				}
+				ctx = network.WithConnManagementScope(ctx, scope)
+				context.AfterFunc(ctx, func() {
+					scope.Done()
+				})
+				return ctx, nil
+			}),
+			quicreuse.VerifySourceAddress(func(addr net.Addr) bool {
+				return rm.VerifySourceAddress(addr)
+			}),
+		}
+		baseOpts = append(baseOpts, opts...)
+		cm, err := quicreuse.NewConnManager(key, tokenGenerator, baseOpts...)
+		if err != nil {
+			return nil, err
+		}
+		if onCreated != nil {
+			onCreated(cm)
+		}
+		return cm, nil
+	}
+}
+
 // create libp2p node
 // circuit relay need to be enabled to hide the real server ip.
-func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.AddrInfo) (host.Host, *dht.IpfsDHT, error) {
+func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.AddrInfo) (host.Host, *dht.IpfsDHT, *udpmux.Mux, *quicreuse.ConnManager, error) {
 
 	folder := fmt.Sprintf("data/%s", strings.ReplaceAll(options.Namespace, "-", "_"))
 	if err := os.MkdirAll(folder, 0644); err != nil {
-		return nil, nil, errors.WithStack(err)
+		return nil, nil, nil, nil, errors.WithStack(err)
 	}
 	keyPath := fmt.Sprintf("%s/keyfile", folder)
 	priv, err := getPrivKey(keyPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	// resource manager
 	limits := getResourceLimits()
@@ -543,13 +736,27 @@ func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.A
 		),
 	)
 	if err != nil {
-		return nil, nil, errors.WithStack(err)
+		return nil, nil, nil, nil, errors.WithStack(err)
 	}
 
+	listenAddr := "/ip4/0.0.0.0/udp/4001/quic-v1"
+	if testing.Testing() {
+		// Use an ephemeral loopback port during go test so parallel test packages
+		// and any live goose instance on :4001 never collide.
+		listenAddr = "/ip4/127.0.0.1/udp/0/quic-v1"
+	}
+
+	mux := udpmux.New()
+	var qcm *quicreuse.ConnManager
 	var idht *dht.IpfsDHT
 	opts := []libp2p.Option{
-		libp2p.ListenAddrStrings("/ip4/0.0.0.0/udp/4001/quic-v1"),
+		libp2p.ListenAddrStrings(listenAddr),
 		libp2p.Identity(priv),
+		// Share the underlying UDP socket between libp2p QUIC and udpmux direct-UDP transports.
+		libp2p.QUICReuse(
+			newGooseQUICConnManagerFactory(func(cm *quicreuse.ConnManager) { qcm = cm }),
+			quicreuse.OverrideListenUDP(mux.ListenUDP),
+		),
 		// enable relay
 		libp2p.EnableRelay(),
 		// enable node to use relay for wire communication
@@ -587,9 +794,9 @@ func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.A
 		opts = append(opts, libp2p.ForceReachabilityPublic())
 	}
 
-	host, err := libp2p.New(opts...)
+	h, err := libp2p.New(opts...)
 	if err != nil {
-		return nil, nil, errors.WithStack(err)
+		return nil, nil, nil, nil, errors.WithStack(err)
 	}
-	return host, idht, nil
+	return h, idht, mux, qcm, nil
 }

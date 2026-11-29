@@ -75,8 +75,8 @@ type Router struct {
 	id string
 	// name
 	name string
-	// lock
-	lock sync.Mutex
+	// lock protects portStats and routeTable; RWMutex allows concurrent lookups
+	lock sync.RWMutex
 	// port routing infos
 	portStats map[*Port]portState
 	// forward networks
@@ -317,8 +317,8 @@ func (r *Router) UpdateRouting(p *Port, routing message.Routing) error {
 
 // find dest port
 func (r *Router) FindDestPort(dst net.IP) (*Port, error) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
+	r.lock.RLock()
+	defer r.lock.RUnlock()
 
 	containingNetworks, err := r.routeTable.ContainingNetworks(dst)
 	if err != nil {
@@ -402,9 +402,9 @@ func (r *Router) handleRouting(p *Port) error {
 			return nil
 		case <-ticker.C:
 			// check routing status
-			r.lock.Lock()
+			r.lock.RLock()
 			state, ok := r.portStats[p]
-			r.lock.Unlock()
+			r.lock.RUnlock()
 			if ok {
 				diff := time.Now().Sub(state.updatedAt)
 				if diff > idleTimeout {
@@ -460,8 +460,8 @@ func (r *Router) handleRouting(p *Port) error {
 
 // get routings to send to the port
 func (r *Router) getRoutingsForPort(p *Port) ([]message.RoutingEntry, error) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
+	r.lock.RLock()
+	defer r.lock.RUnlock()
 
 	routings := []message.RoutingEntry{}
 
@@ -535,43 +535,68 @@ func (r *Router) clearRouting(p *Port) error {
 // refresh routing tables
 func (r *Router) refreshRoutings() error {
 
-	now := time.Now()
-	r.lock.Lock()
-	defer r.lock.Unlock()
-
-	all, err := r.routeTable.CoveredNetworks(*cidranger.AllIPv4)
-	if err != nil {
-		return errors.WithStack(err)
+	type nameRecord struct {
+		name string
+		ip   net.IP
 	}
 
-	t := table.NewWriter()
-	t.SetOutputMirror(os.Stdout)
-	t.AppendHeader(table.Row{"Network", "Port", "Metric", "RTT", "Name"})
-	for _, e := range all {
-		if entry, ok := e.(*routingEntry); ok {
-			t.AppendRow(table.Row{
-				entry.network.String(),
-				entry.port.String(),
-				entry.metric,
-				fmt.Sprintf("%d ms", entry.rtt),
-				entry.Name(),
-			})
-			if now.Sub(entry.updatedAt) > routingExpire {
-				// entry expired, remove the routing
-				if _, err := r.routeTable.Remove(entry.Network()); err != nil {
-					return errors.WithStack(err)
-				}
-			} else {
-				// update dns names for peers
-				if r.fakeIP != nil {
+	now := time.Now()
+	var rows []table.Row
+	var names []nameRecord
+
+	// Hold r.lock only while inspecting/pruning the route table; perform DNS cache
+	// updates and stdout rendering outside the lock so forwarding never stalls.
+	err := func() error {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+
+		all, err := r.routeTable.CoveredNetworks(*cidranger.AllIPv4)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+
+		rows = make([]table.Row, 0, len(all))
+		for _, e := range all {
+			if entry, ok := e.(*routingEntry); ok {
+				rows = append(rows, table.Row{
+					entry.network.String(),
+					entry.port.String(),
+					entry.port.Protocol(),
+					entry.metric,
+					fmt.Sprintf("%d ms", entry.rtt),
+					entry.Name(),
+				})
+				if now.Sub(entry.updatedAt) > routingExpire {
+					// entry expired, remove the routing
+					if _, err := r.routeTable.Remove(entry.Network()); err != nil {
+						return errors.WithStack(err)
+					}
+				} else if r.fakeIP != nil {
 					if mask, _ := entry.network.Mask.Size(); mask == 32 {
 						if name := entry.Name(); name != "" {
-							r.fakeIP.SetNameRecord(entry.Name(), entry.Network().IP)
+							names = append(names, nameRecord{name: name, ip: entry.Network().IP})
 						}
 					}
 				}
 			}
 		}
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+
+	if r.fakeIP != nil {
+		for _, rec := range names {
+			r.fakeIP.SetNameRecord(rec.name, rec.ip)
+		}
+	}
+
+	t := table.NewWriter()
+	t.SetOutputMirror(os.Stdout)
+	t.AppendHeader(table.Row{"Network", "Port", "Proto", "Metric", "RTT", "Name"})
+	for _, row := range rows {
+		t.AppendRow(row)
 	}
 	t.Render()
 	return nil

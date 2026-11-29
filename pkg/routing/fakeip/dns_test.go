@@ -172,7 +172,7 @@ func TestFakeIPExpirationAndPoolReuse(t *testing.T) {
 	base := time.Now()
 	manager.mu.Lock()
 	for _, item := range manager.trackings {
-		item.Updated = base.Add(-20 * time.Hour)
+		item.Updated.Store(base.Add(-20 * time.Hour).UnixNano())
 	}
 	manager.mu.Unlock()
 
@@ -210,5 +210,157 @@ func TestFakeIPExpirationAndPoolReuse(t *testing.T) {
 	manager.mu.Unlock()
 	if exists {
 		t.Fatal("expected expired nameServer entry to be deleted")
+	}
+}
+
+func TestNATIncrementalChecksumMatchesGopacket(t *testing.T) {
+	mgr := NewFakeIPManager("11.0.0.0/16", "", "")
+	realIP := net.IPv4(142, 250, 80, 46).To4()
+	clientIP := net.IPv4(192, 168, 32, 10).To4()
+
+	// Seed realIP -> fakeIP mapping via a DNS A response.
+	dnsResp := dnsPacket(t, true, 1, [][2]interface{}{{uint16(1), []byte(realIP)}}, nil)
+	dnsPkt := &message.Packet{Data: append([]byte(nil), dnsResp...)}
+	if drop, err := mgr.Egress(dnsPkt); err != nil || drop {
+		t.Fatalf("seed DNS response: drop=%v err=%v", drop, err)
+	}
+	fakeIP := answerIP(t, dnsPkt.Data).To4()
+
+	serialize := func(l ...gopacket.SerializableLayer) []byte {
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{
+			ComputeChecksums: true,
+			FixLengths:       true,
+		}, l...); err != nil {
+			t.Fatalf("serialize: %v", err)
+		}
+		return append([]byte(nil), buf.Bytes()...)
+	}
+
+	payload := gopacket.Payload(make([]byte, 960))
+	for i := range payload {
+		payload[i] = byte(i*3 + 1)
+	}
+
+	// 1. TCP dNAT (client -> fakeIP becomes client -> realIP)
+	ipOut := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: clientIP, DstIP: fakeIP}
+	tcpOut := &layers.TCP{SrcPort: 54321, DstPort: 443, Seq: 100, Ack: 200, ACK: true, Window: 65535}
+	_ = tcpOut.SetNetworkLayerForChecksum(ipOut)
+	rawTCP := serialize(ipOut, tcpOut, payload)
+
+	ipOutWant := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: clientIP, DstIP: realIP}
+	tcpOutWant := &layers.TCP{SrcPort: 54321, DstPort: 443, Seq: 100, Ack: 200, ACK: true, Window: 65535}
+	_ = tcpOutWant.SetNetworkLayerForChecksum(ipOutWant)
+	wantTCP := serialize(ipOutWant, tcpOutWant, payload)
+
+	pkt := &message.Packet{Src: clientIP, Dst: fakeIP, Data: rawTCP}
+	if drop, err := mgr.Ingress(pkt); err != nil || drop {
+		t.Fatalf("TCP Ingress dNAT: drop=%v err=%v", drop, err)
+	}
+	if !pkt.Dst.Equal(realIP) || !bytes.Equal(pkt.Data, wantTCP) {
+		t.Fatalf("TCP dNAT mismatch:\ngot  dst=%v ipCsum=%x tcpCsum=%x\nwant dst=%v ipCsum=%x tcpCsum=%x",
+			pkt.Dst, pkt.Data[10:12], pkt.Data[36:38], realIP, wantTCP[10:12], wantTCP[36:38])
+	}
+
+	// 2. TCP sNAT (realIP -> client becomes fakeIP -> client)
+	ipIn := &layers.IPv4{Version: 4, IHL: 5, TTL: 56, Protocol: layers.IPProtocolTCP, SrcIP: realIP, DstIP: clientIP}
+	tcpIn := &layers.TCP{SrcPort: 443, DstPort: 54321, Seq: 200, Ack: 100, ACK: true, Window: 65535}
+	_ = tcpIn.SetNetworkLayerForChecksum(ipIn)
+	rawTCPIn := serialize(ipIn, tcpIn, payload)
+
+	ipInWant := &layers.IPv4{Version: 4, IHL: 5, TTL: 56, Protocol: layers.IPProtocolTCP, SrcIP: fakeIP, DstIP: clientIP}
+	tcpInWant := &layers.TCP{SrcPort: 443, DstPort: 54321, Seq: 200, Ack: 100, ACK: true, Window: 65535}
+	_ = tcpInWant.SetNetworkLayerForChecksum(ipInWant)
+	wantTCPIn := serialize(ipInWant, tcpInWant, payload)
+
+	pktIn := &message.Packet{Src: realIP, Dst: clientIP, Data: rawTCPIn}
+	if drop, err := mgr.Egress(pktIn); err != nil || drop {
+		t.Fatalf("TCP Egress sNAT: drop=%v err=%v", drop, err)
+	}
+	if !pktIn.Src.Equal(fakeIP) || !bytes.Equal(pktIn.Data, wantTCPIn) {
+		t.Fatalf("TCP sNAT mismatch:\ngot  src=%v ipCsum=%x tcpCsum=%x\nwant src=%v ipCsum=%x tcpCsum=%x",
+			pktIn.Src, pktIn.Data[10:12], pktIn.Data[36:38], fakeIP, wantTCPIn[10:12], wantTCPIn[36:38])
+	}
+
+	// 3. UDP with non-zero checksum and UDP with zero checksum (RFC 768)
+	ipUDP := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: clientIP, DstIP: fakeIP}
+	udp := &layers.UDP{SrcPort: 12345, DstPort: 443}
+	_ = udp.SetNetworkLayerForChecksum(ipUDP)
+	rawUDP := serialize(ipUDP, udp, payload)
+
+	ipUDPWant := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: clientIP, DstIP: realIP}
+	udpWant := &layers.UDP{SrcPort: 12345, DstPort: 443}
+	_ = udpWant.SetNetworkLayerForChecksum(ipUDPWant)
+	wantUDP := serialize(ipUDPWant, udpWant, payload)
+
+	pktUDP := &message.Packet{Src: clientIP, Dst: fakeIP, Data: append([]byte(nil), rawUDP...)}
+	if _, err := mgr.Ingress(pktUDP); err != nil {
+		t.Fatalf("UDP Ingress dNAT: %v", err)
+	}
+	if !bytes.Equal(pktUDP.Data, wantUDP) {
+		t.Fatalf("UDP dNAT mismatch: got csum=%x want=%x", pktUDP.Data[26:28], wantUDP[26:28])
+	}
+
+	rawUDPZero := append([]byte(nil), rawUDP...)
+	rawUDPZero[26], rawUDPZero[27] = 0, 0
+	pktUDPZero := &message.Packet{Src: clientIP, Dst: fakeIP, Data: rawUDPZero}
+	if _, err := mgr.Ingress(pktUDPZero); err != nil {
+		t.Fatalf("UDP zero-csum Ingress: %v", err)
+	}
+	if pktUDPZero.Data[26] != 0 || pktUDPZero.Data[27] != 0 {
+		t.Fatalf("zero UDP checksum was modified to %x", pktUDPZero.Data[26:28])
+	}
+}
+
+func BenchmarkFakeIPFastPath_PassThrough_1000B(b *testing.B) {
+	mgr := NewFakeIPManager("11.0.0.0/16", "", "")
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(10, 5, 29, 245), DstIP: net.IPv4(192, 168, 32, 10)}
+	tcp := &layers.TCP{SrcPort: 443, DstPort: 50000}
+	_ = tcp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	_ = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(make([]byte, 960)))
+	raw := append([]byte(nil), buf.Bytes()...)
+
+	pkt := message.Packet{Src: ip.SrcIP, Dst: ip.DstIP, Data: raw}
+	b.SetBytes(1000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = mgr.Ingress(&pkt)
+		_, _ = mgr.Egress(&pkt)
+	}
+}
+
+func BenchmarkFakeIPFastPath_Rewrite_1000B(b *testing.B) {
+	mgr := NewFakeIPManager("11.0.0.0/16", "", "")
+	realIP := net.IPv4(142, 250, 80, 46).To4()
+	clientIP := net.IPv4(192, 168, 32, 10).To4()
+	fakeIP, err := mgr.alloc("bench.example.com", realIP)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: clientIP, DstIP: fakeIP}
+	tcp := &layers.TCP{SrcPort: 50000, DstPort: 443}
+	_ = tcp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	_ = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(make([]byte, 960)))
+	outRaw := append([]byte(nil), buf.Bytes()...)
+
+	ipIn := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: realIP, DstIP: clientIP}
+	tcpIn := &layers.TCP{SrcPort: 443, DstPort: 50000}
+	_ = tcpIn.SetNetworkLayerForChecksum(ipIn)
+	bufIn := gopacket.NewSerializeBuffer()
+	_ = gopacket.SerializeLayers(bufIn, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ipIn, tcpIn, gopacket.Payload(make([]byte, 960)))
+	inRaw := append([]byte(nil), bufIn.Bytes()...)
+
+	b.SetBytes(1000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		copy(outRaw[16:20], fakeIP.To4())
+		outPkt := message.Packet{Src: clientIP, Dst: fakeIP, Data: outRaw}
+		_, _ = mgr.Ingress(&outPkt)
+
+		copy(inRaw[12:16], realIP)
+		inPkt := message.Packet{Src: realIP, Dst: clientIP, Data: inRaw}
+		_, _ = mgr.Egress(&inPkt)
 	}
 }

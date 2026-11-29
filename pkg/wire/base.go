@@ -33,6 +33,8 @@ type Wire interface {
 	Endpoint() string
 	// addr
 	Address() net.IP
+	// transport protocol label for diagnostics and routing table output
+	Protocol() string
 	// Encode
 	Encode(*message.Message) error
 	// Decode
@@ -50,6 +52,10 @@ func (w *BaseWire) Endpoint() string {
 
 func (w *BaseWire) Address() net.IP {
 	return net.IP{}
+}
+
+func (w *BaseWire) Protocol() string {
+	return ""
 }
 
 // Encode

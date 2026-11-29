@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nickjfree/goose/pkg/routing/rule"
@@ -31,7 +32,7 @@ type dnsRecord struct {
 type ipTracking struct {
 	Real    net.IP
 	Fake    net.IP
-	Updated time.Time
+	Updated atomic.Int64 // unix nanos; updated atomically under RLock
 }
 
 // fake ip manager
@@ -52,8 +53,8 @@ type FakeIPManager struct {
 	rule *rule.Rule
 	// fale name server cache
 	nameServer map[string][]dnsRecord
-	// lock
-	mu sync.Mutex
+	// lock protects maps; RWMutex lets hot-path lookups run concurrently
+	mu sync.RWMutex
 }
 
 func NewFakeIPManager(network, script, db string) *FakeIPManager {
@@ -104,7 +105,7 @@ func (manager *FakeIPManager) expire(now time.Time) {
 	old := manager.trackings
 	manager.trackings = []*ipTracking{}
 	for _, item := range old {
-		if now.Sub(item.Updated) < fakeIPExpire {
+		if now.Sub(time.Unix(0, item.Updated.Load())) < fakeIPExpire {
 			manager.trackings = append(manager.trackings, item)
 		} else {
 			// free the expired item
@@ -140,14 +141,16 @@ func (manager *FakeIPManager) alloc(domain string, real net.IP) (net.IP, error) 
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 
-	realKey := ipKey(real)
+	real4 := append(net.IP(nil), real.To4()...)
+	realKey := ipKey(real4)
 	// remember the domain this ip was resolved from. the newest one wins
 	if domain != "" {
 		manager.r2d[realKey] = domain
 	}
+	now := time.Now().UnixNano()
 	// find fakeip from mapping
 	if item, ok := manager.r2f[realKey]; ok {
-		item.Updated = time.Now()
+		item.Updated.Store(now)
 		return item.Fake, nil
 	}
 	// alloc new fake ip
@@ -156,10 +159,10 @@ func (manager *FakeIPManager) alloc(domain string, real net.IP) (net.IP, error) 
 		return nil, err
 	}
 	item := &ipTracking{
-		Real:    real,
-		Fake:    fake,
-		Updated: time.Now(),
+		Real: real4,
+		Fake: fake,
 	}
+	item.Updated.Store(now)
 	// update mapping
 	manager.f2r[ipKey(fake)] = item
 	manager.r2f[realKey] = item
@@ -169,10 +172,11 @@ func (manager *FakeIPManager) alloc(domain string, real net.IP) (net.IP, error) 
 
 // get real ip by fake ip
 func (manager *FakeIPManager) toReal(fake net.IP) *net.IP {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	if item, ok := manager.f2r[ipKey(fake)]; ok {
-		item.Updated = time.Now()
+	manager.mu.RLock()
+	item, ok := manager.f2r[ipKey(fake)]
+	manager.mu.RUnlock()
+	if ok {
+		item.Updated.Store(time.Now().UnixNano())
 		return &item.Real
 	}
 	return nil
@@ -180,10 +184,11 @@ func (manager *FakeIPManager) toReal(fake net.IP) *net.IP {
 
 // get fake ip by real ip
 func (manager *FakeIPManager) toFake(real net.IP) *net.IP {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	if item, ok := manager.r2f[ipKey(real)]; ok {
-		item.Updated = time.Now()
+	manager.mu.RLock()
+	item, ok := manager.r2f[ipKey(real)]
+	manager.mu.RUnlock()
+	if ok {
+		item.Updated.Store(time.Now().UnixNano())
 		return &item.Fake
 	}
 	return nil
@@ -191,8 +196,8 @@ func (manager *FakeIPManager) toFake(real net.IP) *net.IP {
 
 // get the domain name the ip was resolved from. empty if unknown
 func (manager *FakeIPManager) Domain(ip net.IP) string {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
 	return manager.r2d[ipKey(ip)]
 }
 
