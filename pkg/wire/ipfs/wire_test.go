@@ -239,20 +239,40 @@ func TestBackwardCompat_Legacy030Fallback(t *testing.T) {
 	}
 }
 
-func TestFilterTunnelAddrs(t *testing.T) {
-	wire.SetLocalTunnelIP(net.IPv4(192, 168, 99, 77))
+func TestFilterAdvertisedAddrs(t *testing.T) {
+	// Even a non-RFC1918 local tunnel IP must be stripped.
+	wire.SetLocalTunnelIP(net.IPv4(11, 22, 33, 44))
 	addrs := []ma.Multiaddr{
+		// Dropped: Goose TUN IP, RFC 1918 inner LAN, docker bridge, CGNAT, link-local, loopback, private IPv6, private relay
+		ma.StringCast("/ip4/11.22.33.44/udp/4001/quic-v1"),
 		ma.StringCast("/ip4/192.168.99.77/udp/4001/quic-v1"),
 		ma.StringCast("/ip4/10.120.16.245/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/10.5.26.234/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/172.17.0.1/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/100.64.1.2/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/169.254.10.20/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/127.0.0.1/udp/4001/quic-v1"),
+		ma.StringCast("/ip6/fd00::1/udp/4001/quic-v1"),
+		ma.StringCast("/ip4/10.5.29.169/udp/4001/quic-v1/p2p/QmUmhVakFSTeGEL8jnYgPkX4ffzcjQWHyCE3i79wrDVwmn/p2p-circuit"),
+		// Kept: public direct IPv4/IPv6, public /p2p-circuit relay, bare /p2p-circuit
+		ma.StringCast("/ip4/175.178.59.130/udp/8802/quic-v1"),
+		ma.StringCast("/ip6/2001:4860:4860::8888/udp/4001/quic-v1"),
 		ma.StringCast("/ip4/175.178.59.130/udp/8802/quic-v1/p2p/QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq/p2p-circuit"),
+		ma.StringCast("/p2p/QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq/p2p-circuit"),
 	}
-	got := filterTunnelAddrs(addrs)
-	if len(got) != 2 {
-		t.Fatalf("filterTunnelAddrs kept %d addrs (%v), want 2", len(got), got)
+	got := filterAdvertisedAddrs(addrs)
+	want := []string{
+		"/ip4/175.178.59.130/udp/8802/quic-v1",
+		"/ip6/2001:4860:4860::8888/udp/4001/quic-v1",
+		"/ip4/175.178.59.130/udp/8802/quic-v1/p2p/QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq/p2p-circuit",
+		"/p2p/QmT8huihz7rir54HJVXfVA6LvKWhHh93svoHp7KHv2MbBq/p2p-circuit",
 	}
-	for _, a := range got {
-		if strings.Contains(a.String(), "192.168.99.77") {
-			t.Fatalf("tunnel address %s was not filtered out", a)
+	if len(got) != len(want) {
+		t.Fatalf("filterAdvertisedAddrs kept %d addrs (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Fatalf("got[%d] = %s, want %s", i, got[i], want[i])
 		}
 	}
 }

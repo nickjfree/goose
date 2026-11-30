@@ -31,6 +31,7 @@ import (
 	quic_transport "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/quic-go/quic-go"
 
 	"github.com/nickjfree/goose/pkg/message"
@@ -727,9 +728,27 @@ func newGooseQUICConnManagerFactory(onCreated func(*quicreuse.ConnManager)) func
 	}
 }
 
-// filterTunnelAddrs strips Goose's own virtual TUN interface addresses from libp2p's
-// advertised multiaddrs so peers never recursively tunnel libp2p QUIC/DHT inside Goose.
-func filterTunnelAddrs(addrs []ma.Multiaddr) []ma.Multiaddr {
+func hasIPOrDNSComponent(addr ma.Multiaddr) bool {
+	if len(addr) == 0 {
+		return false
+	}
+	first, _ := ma.SplitFirst(addr)
+	if first == nil {
+		return false
+	}
+	switch first.Protocol().Code {
+	case ma.P_IP4, ma.P_IP6, ma.P_IP6ZONE, ma.P_DNS, ma.P_DNS4, ma.P_DNS6, ma.P_DNSADDR:
+		return true
+	}
+	return false
+}
+
+// filterAdvertisedAddrs strips non-public (private/inner LAN, CGNAT, loopback,
+// link-local) addresses and Goose's own virtual TUN interface addresses from
+// libp2p's advertised multiaddrs. Keeping only globally routable addresses and
+// public /p2p-circuit relay addresses prevents peers from dialing inner IPs
+// through forwarded Goose CIDRs (Goose-over-Goose hairpins).
+func filterAdvertisedAddrs(addrs []ma.Multiaddr) []ma.Multiaddr {
 	var tunIfIPs []net.IP
 	if iface, err := net.InterfaceByName("goose"); err == nil {
 		if ifAddrs, err := iface.Addrs(); err == nil {
@@ -749,8 +768,13 @@ func filterTunnelAddrs(addrs []ma.Multiaddr) []ma.Multiaddr {
 
 	out := make([]ma.Multiaddr, 0, len(addrs))
 	for _, addr := range addrs {
-		ipStr, err := addr.ValueForProtocol(ma.P_IP4)
-		if err == nil {
+		// Drop any IP/DNS multiaddr that is not globally routable (RFC 1918,
+		// RFC 6598 CGNAT, loopback, link-local, ULA, etc.). Public /p2p-circuit
+		// and bare /p2p-circuit multiaddrs are preserved.
+		if hasIPOrDNSComponent(addr) && !manet.IsPublicAddr(addr) {
+			continue
+		}
+		if ipStr, err := addr.ValueForProtocol(ma.P_IP4); err == nil {
 			if ip := net.ParseIP(ipStr); ip != nil {
 				if wire.IsLocalTunnelIP(ip) || (cfgIP != nil && cfgIP.Equal(ip)) {
 					continue
@@ -815,7 +839,8 @@ func createHost(peerSource func(ctx context.Context, numPeers int) <-chan peer.A
 	var idht *dht.IpfsDHT
 	opts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddr),
-		libp2p.AddrsFactory(filterTunnelAddrs),
+		libp2p.AddrsFactory(filterAdvertisedAddrs),
+		libp2p.NonPublicAddrPublishing(false),
 		libp2p.Identity(priv),
 		// Share the underlying UDP socket between libp2p QUIC and udpmux direct-UDP transports.
 		libp2p.QUICReuse(
